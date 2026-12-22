@@ -17,16 +17,21 @@
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "advapi32.lib")
 
-constexpr UINT WM_TRAYICON      = WM_USER + 1;
-constexpr UINT ID_TRAY_WAKE     = 1001;
-constexpr UINT ID_TRAY_OFF      = 1002;
-constexpr UINT ID_TRAY_REQ_PIN  = 1003;
-constexpr UINT ID_TRAY_SET_PIN  = 1004;
-constexpr UINT ID_TRAY_CFG      = 1005;
-constexpr UINT ID_TRAY_EXIT     = 1006;
+constexpr UINT WM_TRAYICON       = WM_USER + 1;
+constexpr UINT ID_TRAY_WAKE      = 1001;
+constexpr UINT ID_TRAY_OFF       = 1002;
+constexpr UINT ID_TRAY_REQ_PIN   = 1003;
+constexpr UINT ID_TRAY_SET_PIN   = 1004;
+constexpr UINT ID_TRAY_AUTOSTART = 1005;
+constexpr UINT ID_TRAY_CFG       = 1006;
+constexpr UINT ID_TRAY_EXIT      = 1007;
 
-constexpr int ID_PIN_EDIT       = 2001;
+constexpr int ID_PIN_EDIT        = 2001;
+
+constexpr const wchar_t* RUN_REG_PATH = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr const wchar_t* RUN_VAL_NAME = L"BraviaWakeSleep";
 
 struct BraviaConfig
 {
@@ -40,15 +45,57 @@ struct BraviaConfig
 NOTIFYICONDATAW nid = {};
 std::atomic<bool> g_isBusy{ false };
 
-std::wstring GetIniPath()
+std::wstring GetExePath()
 {
     wchar_t exePath[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    std::wstring path(exePath);
+    return std::wstring(exePath);
+}
+
+std::wstring GetIniPath()
+{
+    std::wstring path = GetExePath();
     size_t pos = path.find_last_of(L"\\/");
     if (pos != std::wstring::npos)
         path = path.substr(0, pos + 1);
     return path + L"BraviaWakeSleep.ini";
+}
+
+bool IsAutoStartEnabled()
+{
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_REG_PATH, 0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS)
+        return false;
+
+    DWORD type = 0;
+    DWORD size = 0;
+    LSTATUS status = RegQueryValueExW(hKey, RUN_VAL_NAME, nullptr, &type, nullptr, &size);
+    RegCloseKey(hKey);
+    return (status == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && size > sizeof(wchar_t));
+}
+
+bool SetAutoStartEnabled(bool enable)
+{
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_REG_PATH, 0, KEY_SET_VALUE, &hKey) != ERROR_SUCCESS)
+        return false;
+
+    LSTATUS status = ERROR_SUCCESS;
+    if (enable)
+    {
+        std::wstring cmd = L"\"" + GetExePath() + L"\"";
+        DWORD byteSize = static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t));
+        status = RegSetValueExW(hKey, RUN_VAL_NAME, 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()), byteSize);
+    }
+    else
+    {
+        status = RegDeleteValueW(hKey, RUN_VAL_NAME);
+        if (status == ERROR_FILE_NOT_FOUND)
+            status = ERROR_SUCCESS;
+    }
+
+    RegCloseKey(hKey);
+    return (status == ERROR_SUCCESS);
 }
 
 bool ParseMac(const std::wstring& macStr, unsigned char outMac[6])
@@ -529,8 +576,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             }
 
             AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(hMenu, MF_STRING, ID_TRAY_CFG,  L"Edit Config (INI)");
-            AppendMenuW(hMenu, MF_STRING, ID_TRAY_EXIT, L"Exit");
+            UINT autoFlags = MF_STRING | (IsAutoStartEnabled() ? MF_CHECKED : MF_UNCHECKED);
+            AppendMenuW(hMenu, autoFlags, ID_TRAY_AUTOSTART, L"Auto-Start with Windows");
+            AppendMenuW(hMenu, MF_STRING, ID_TRAY_CFG,       L"Edit Config (INI)");
+            AppendMenuW(hMenu, MF_STRING, ID_TRAY_EXIT,      L"Exit");
 
             SetForegroundWindow(hwnd);
             TrackPopupMenu(hMenu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd, nullptr);
@@ -566,6 +615,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     TriggerRegisterAsync(pin);
                 }
             }
+            break;
+        }
+
+        case ID_TRAY_AUTOSTART:
+        {
+            bool targetState = !IsAutoStartEnabled();
+            SetAutoStartEnabled(targetState);
             break;
         }
 
